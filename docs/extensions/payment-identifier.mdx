@@ -3,7 +3,7 @@ title: "Payment-Identifier (Idempotency)"
 description: "The payment-identifier extension enables idempotency for x402 payments, allowing clients to safely retry requests without duplicate payment processing."
 ---
 
-The payment-identifier extension provides an idempotency mechanism for x402 payments. Clients can include a unique payment ID with their requests, and servers can use this ID to deduplicate payment processing - ensuring that retries with the same payment ID return cached responses without re-processing payments.
+A payment ID identifies one logical purchase. When an authenticated caller retries a completed purchase, a server can return the saved result if the request and payment terms still match.
 
 ## Use Cases
 
@@ -14,10 +14,12 @@ The payment-identifier extension provides an idempotency mechanism for x402 paym
 
 ## How It Works
 
-1. Server advertises `payment-identifier` extension support in the `PaymentRequired` response
-2. Client generates a unique payment ID and includes it in the `PaymentPayload`
-3. Server caches responses keyed by payment ID (with configurable TTL)
-4. Retry requests with the same payment ID return cached responses without re-processing payment
+1. The server advertises `payment-identifier` extension support in the `PaymentRequired` response
+2. The client generates a unique payment ID and includes it in the `PaymentPayload`
+3. After successful settlement, the server stores the result with that ID
+   and the current request facts, under a configurable TTL
+4. During that TTL, a matching retry gets the saved result. Different facts
+   for the same ID give `409 Conflict` without another execution
 
 ## Quickstart for Buyers (Clients)
 
@@ -69,7 +71,7 @@ const fetchWithPayment = wrapFetchWithPayment(fetch, client);
 // First request - payment is processed
 const response1 = await fetchWithPayment(url);
 
-// Retry with same payment ID - cached response returned (no payment)
+// Reuse this ID only for a retry of the same purchase
 const response2 = await fetchWithPayment(url);
 ```
 
@@ -123,7 +125,7 @@ async with x402HttpxClient(client) as http:
     # First request - payment is processed
     response1 = await http.get(url)
 
-    # Retry with same payment ID - cached response returned (no payment)
+    # Reuse this ID only for a retry of the same purchase
     response2 = await http.get(url)
 ```
 
@@ -184,7 +186,7 @@ client.OnBeforePaymentCreation(func(ctx x402.PaymentCreationContext) (*x402.Befo
 // First request - payment is processed
 response1, err := client.MakeRequest(url)
 
-// Retry with same payment ID - cached response returned (no payment)
+// Reuse this ID only for a retry of the same purchase
 response2, err := client.MakeRequest(url)
 ```
 
@@ -200,6 +202,20 @@ response2, err := client.MakeRequest(url)
 4. **Don't reuse payment IDs** across different logical requests
 
 ## Quickstart for Sellers (Servers)
+
+Use a separate store for each authenticated caller. Before processing a
+payment, look up the caller's payment ID. Compare the current request and
+its server-validated terms with the saved [request fingerprint](#request-binding).
+The examples represent this fingerprint as eight normalized fields. Include
+any query or body values that change the operation in its identity.
+
+- **Hit:** Return the stored result without running the operation again.
+- **Conflict:** Return HTTP `409` without running the operation.
+- **Process:** Follow the normal payment flow for a new ID, an omitted optional ID or an expired record.
+
+Record the result only after successful settlement. These in-memory examples
+assume serialized access per caller and ID. To handle simultaneous first
+requests, coordinate ownership before the operation starts.
 
 <Tabs>
 <Tab title="TypeScript">
@@ -246,55 +262,52 @@ declarePaymentIdentifierExtension(false)
 declarePaymentIdentifierExtension(true)
 ```
 
-### Step 2: Cache Responses After Settlement
+### Step 2: Read a completed entry
 
-Store responses after successful payment settlement:
+`extractPaymentIdentifier(paymentPayload)` returns `string | null`. Pass that
+value, this caller's store, and the current facts:
 
 ```typescript
-import { extractPaymentIdentifier } from "@x402/extensions/payment-identifier";
+// scheme, network, asset, amount, payTo, method, route, operation
+type Facts = readonly [string, string, string, string, string, string, string, string];
+type Entry<R> = { facts: Facts; result: R; settledAtMs: number };
+type Decision<R> =
+  | { kind: "hit"; result: R }
+  | { kind: "conflict" }
+  | { kind: "process" };
 
-// In-memory cache (use Redis in production)
-const idempotencyCache = new Map<string, { timestamp: number; response: unknown }>();
-const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
-
-const resourceServer = new x402ResourceServer(facilitatorClient)
-  .register("eip155:84532", new ExactEvmScheme())
-  .onAfterSettle(async ({ paymentPayload }) => {
-    const paymentId = extractPaymentIdentifier(paymentPayload);
-    if (paymentId) {
-      idempotencyCache.set(paymentId, {
-        timestamp: Date.now(),
-        response: { /* your response data */ },
-      });
-    }
-  });
+function readCompletedEntry<R>(
+  paymentId: string | null, callerStore: Map<string, Entry<R>>,
+  current: Facts, nowMs: number, ttlMs: number,
+): Decision<R> {
+  if (paymentId === null) return { kind: "process" };
+  const existing = callerStore.get(paymentId);
+  if (existing === undefined || nowMs - existing.settledAtMs >= ttlMs) {
+    return { kind: "process" };
+  }
+  if (existing.facts.some((value, index) => value !== current[index])) {
+    return { kind: "conflict" };
+  }
+  return { kind: "hit", result: existing.result };
+}
 ```
 
-### Step 3: Check Cache Before Payment
+### Step 3: Record after settlement
 
-Use the `onProtectedRequest` hook to return cached responses and skip payment processing:
+Call this only with a completed settled result:
 
 ```typescript
-const httpServer = new x402HTTPResourceServer(resourceServer, routes)
-  .onProtectedRequest(async (context) => {
-    if (!context.paymentHeader) return;
-
-    try {
-      const paymentPayload = JSON.parse(
-        Buffer.from(context.paymentHeader, "base64").toString("utf-8"),
-      );
-      const paymentId = extractPaymentIdentifier(paymentPayload);
-
-      if (paymentId) {
-        const cached = idempotencyCache.get(paymentId);
-        if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
-          return { grantAccess: true }; // Skip payment, serve from cache
-        }
-      }
-    } catch {
-      // Invalid payment header, continue to normal payment flow
-    }
-  });
+function recordSettledResult<R>(
+  paymentId: string | null, callerStore: Map<string, Entry<R>>,
+  current: Facts, result: R, nowMs: number, ttlMs: number,
+): void {
+  if (paymentId === null) return;
+  const decision = readCompletedEntry(
+    paymentId, callerStore, current, nowMs, ttlMs,
+  );
+  if (decision.kind !== "process") return;
+  callerStore.set(paymentId, { facts: [...current], result, settledAtMs: nowMs });
+}
 ```
 
 </Tab>
@@ -342,65 +355,55 @@ declare_payment_identifier_extension(required=False)
 declare_payment_identifier_extension(required=True)
 ```
 
-### Step 2: Cache Responses After Settlement
+### Step 2: Read a completed entry
 
-Store responses after successful payment settlement:
+`extract_payment_identifier(payment_payload)` returns `str | None`. Pass that
+value, this caller's store, and the current facts:
 
 ```python
-import time
-from x402.schemas import SettleContext
-from x402.extensions.payment_identifier import extract_payment_identifier
+from typing import Literal, NamedTuple
 
-# In-memory cache (use Redis in production)
-idempotency_cache: dict = {}
-CACHE_TTL_SECONDS = 60 * 60  # 1 hour
+# scheme, network, asset, amount, payTo, method, route, operation
+Facts = tuple[str, str, str, str, str, str, str, str]
 
-async def after_settle(ctx: SettleContext) -> None:
-    payment_id = extract_payment_identifier(ctx.payment_payload)
-    if payment_id:
-        idempotency_cache[payment_id] = {
-            "timestamp": time.time(),
-            "response": {},  # your response data
-        }
 
-server = x402ResourceServer(facilitator)
-server.register("eip155:84532", ExactEvmServerScheme())
-server.on_after_settle(after_settle)
+class Entry(NamedTuple):
+    facts: Facts
+    result: object
+    settled_at_ms: int
+
+
+def read_completed_entry(
+    payment_id: str | None, caller_store: dict[str, Entry],
+    current: Facts, now_ms: int, ttl_ms: int,
+) -> tuple[Literal["process", "conflict", "hit"], object]:
+    if payment_id is None:
+        return "process", None
+    existing = caller_store.get(payment_id)
+    if existing is None or now_ms - existing.settled_at_ms >= ttl_ms:
+        return "process", None
+    if existing.facts != current:
+        return "conflict", None
+    return "hit", existing.result
 ```
 
-### Step 3: Check Cache Before Payment
+### Step 3: Record after settlement
 
-Use FastAPI middleware to check the cache before the payment middleware processes the request:
+Call this only with a completed settled result:
 
 ```python
-import base64
-import json
-from fastapi import Request, Response
-from x402.schemas import PaymentPayload
-
-@app.middleware("http")
-async def idempotency_middleware(request: Request, call_next):
-    payment_header = request.headers.get("X-Payment")
-    if payment_header:
-        try:
-            payment_data = json.loads(base64.b64decode(payment_header))
-            payment_payload = PaymentPayload.model_validate(payment_data)
-            payment_id = extract_payment_identifier(payment_payload)
-
-            if payment_id:
-                cached = idempotency_cache.get(payment_id)
-                if cached and time.time() - cached["timestamp"] < CACHE_TTL_SECONDS:
-                    return Response(
-                        content=json.dumps(cached["response"]),
-                        media_type="application/json",
-                    )
-        except Exception:
-            pass  # Invalid payment header, continue to normal flow
-
-    return await call_next(request)
-
-# Add payment middleware AFTER idempotency middleware
-app.add_middleware(PaymentMiddlewareASGI, routes=routes, server=server)
+def record_settled_result(
+    payment_id: str | None, caller_store: dict[str, Entry],
+    current: Facts, result: object, now_ms: int, ttl_ms: int,
+) -> None:
+    if payment_id is None:
+        return
+    kind, _ = read_completed_entry(
+        payment_id, caller_store, current, now_ms, ttl_ms
+    )
+    if kind != "process":
+        return
+    caller_store[payment_id] = Entry(current, result, now_ms)
 ```
 
 </Tab>
@@ -437,41 +440,64 @@ routes := x402http.RoutesConfig{
 }
 ```
 
-### Step 2: Extract Payment ID
+### Step 2: Read a completed entry
 
-Use the `ExtractPaymentIdentifier()` utility to get the payment ID from the payload:
+`ExtractPaymentIdentifier(payload, true)` returns `(string, error)`. An empty
+ID with a nil error means the optional ID is missing. Handle a non-nil error
+before lookup. Pass the ID, this caller's store, and the current facts:
 
 ```go
-import "github.com/x402-foundation/x402/go/v2/extensions/paymentidentifier"
-
-// In your handler
-payload := c.MustGet("x402_payload").(x402.PaymentPayload)
-
-paymentID, err := paymentidentifier.ExtractPaymentIdentifier(payload, true)
-if err != nil {
-    // Handle invalid payment ID
-    c.JSON(400, gin.H{"error": err.Error()})
-    return
+// Facts is scheme, network, asset, amount, payTo, method, route, operation.
+type Facts struct {
+	Scheme, Network, Asset, Amount, PayTo, Method, Route, Operation string
+}
+type Entry struct {
+	Facts       Facts
+	Result      any
+	SettledAtMs int64
+}
+type Decision struct {
+	Kind   string
+	Result any
+	Status int
 }
 
-// Check for duplicate
-if existingResponse, found := processedPayments[paymentID]; found {
-    // Return cached response
-    c.JSON(200, existingResponse)
-    return
+func ReadCompletedEntry(
+	paymentID string, callerStore map[string]Entry,
+	current Facts, nowMs, ttlMs int64,
+) Decision {
+	if paymentID == "" {
+		return Decision{Kind: "process"}
+	}
+	existing, ok := callerStore[paymentID]
+	if !ok || nowMs-existing.SettledAtMs >= ttlMs {
+		return Decision{Kind: "process"}
+	}
+	if existing.Facts != current {
+		return Decision{Kind: "conflict", Status: 409}
+	}
+	return Decision{Kind: "hit", Result: existing.Result, Status: 200}
 }
 ```
 
-### Step 3: Cache Responses
+### Step 3: Record after settlement
 
-Store responses after successful payment processing:
+Call this only with a completed settled result:
 
 ```go
-// In-memory cache (use Redis in production)
-var processedPayments = make(map[string]interface{})
-
-// After processing payment
-processedPayments[paymentID] = responseData
+func RecordSettledResult(
+	paymentID string, callerStore map[string]Entry,
+	current Facts, result any, nowMs, ttlMs int64,
+) {
+	if paymentID == "" {
+		return
+	}
+	decision := ReadCompletedEntry(paymentID, callerStore, current, nowMs, ttlMs)
+	if decision.Kind != "process" {
+		return
+	}
+	callerStore[paymentID] = Entry{Facts: current, Result: result, SettledAtMs: nowMs}
+}
 ```
 
 </Tab>
@@ -505,7 +531,7 @@ When the same backend handles multiple paid resources, scope the storage key by 
 
 #### Cache TTL
 
-Adjust `CACHE_TTL_MS` (TypeScript/Go) or `CACHE_TTL_SECONDS` (Python) based on your use case:
+Adjust the completed-entry TTL based on your use case:
 - Short TTL (5-15 min): For time-sensitive resources
 - Long TTL (1-24 hours): For static or infrequently changing resources
 
